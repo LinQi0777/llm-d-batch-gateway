@@ -1294,7 +1294,7 @@ func TestPartialResultsPG(t *testing.T) {
 				checkExpired(t, tc.id, false)
 				requireNoError(t, store.DeleteBatchEntries(ctx, tc.id))
 			}}
-			reader := &PostgresResumableStore{pgCore: &pgCore{pool: barrier, desc: batchDescriptor{}}}
+			reader := &PostgresResumableStore{pgCore: newSharedPgCore(barrier, batchDescriptor{})}
 			resolvedExpired := false
 			page, err := reader.ReadBatchResultsPage(ctx, tc.id, testTenantID, func(meta *api.BatchResultsMeta) (api.BatchResultsPageQuery, error) {
 				resolvedExpired = meta.ResultsExpired

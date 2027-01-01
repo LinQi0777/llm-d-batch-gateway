@@ -55,6 +55,16 @@ func NewPostgresResumableStore(ctx context.Context, config *PostgreSQLConfig) (*
 	return &PostgresResumableStore{pgCore}, nil
 }
 
+// NewPostgresResumableStoreFromBatchDB builds a resumable store that borrows
+// batchDB's existing PostgreSQL pool without opening a second pool or
+// re-running migration checks. Close on the returned store is a no-op.
+func NewPostgresResumableStoreFromBatchDB(batchDB *PostgresBatchDBClient) (*PostgresResumableStore, error) {
+	if batchDB == nil || batchDB.pgCore == nil || batchDB.pool == nil {
+		return nil, fmt.Errorf("NewPostgresResumableStoreFromBatchDB: batchDB pool is nil")
+	}
+	return &PostgresResumableStore{pgCore: newSharedPgCore(batchDB.pool, batchDescriptor{})}, nil
+}
+
 func (c *PostgresResumableStore) Close() error {
 	return c.close()
 }

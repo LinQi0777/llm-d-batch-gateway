@@ -124,3 +124,25 @@ func requireNoError(t *testing.T, err error) {
 	t.Helper()
 	require(t, err == nil, "%v", err)
 }
+
+func TestNewPostgresResumableStoreFromBatchDB_SharedPoolCloseSafety(t *testing.T) {
+	t.Run("nil inputs", func(t *testing.T) {
+		_, err := NewPostgresResumableStoreFromBatchDB(nil)
+		require(t, err != nil, "expected error for nil batchDB")
+		_, err = NewPostgresResumableStoreFromBatchDB(&PostgresBatchDBClient{})
+		require(t, err != nil, "expected error for nil pgCore")
+	})
+	t.Run("borrowed pool close safety", func(t *testing.T) {
+		batchDB, mock := newTestBatchClient(t)
+		batchDB.ownsPool = true
+		resumable, err := NewPostgresResumableStoreFromBatchDB(batchDB)
+		requireNoError(t, err)
+		require(t, !resumable.ownsPool && resumable.pool == mock, "resumable must borrow the batchDB pool")
+		requireNoError(t, resumable.Close())
+		mock.ExpectPing()
+		requireNoError(t, mock.Ping(t.Context()))
+		mock.ExpectClose()
+		requireNoError(t, batchDB.Close())
+		requireNoError(t, mock.ExpectationsWereMet())
+	})
+}
