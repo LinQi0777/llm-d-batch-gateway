@@ -18,6 +18,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1059,4 +1060,108 @@ func TestCollector_Run_ConcurrencyBoundIsRespected(t *testing.T) {
 	if peak := filesClient.peakConcurrency(); peak < 2 {
 		t.Errorf("concurrency too low: peak = %d, want >= 2", peak)
 	}
+}
+
+type partialGCResumableStore struct {
+	*mock.MockResumableStore
+	deleteErr, markErr error
+	deleted, purged    int
+}
+
+func (s *partialGCResumableStore) DeleteBatchEntries(ctx context.Context, id string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deleted++
+	return s.MockResumableStore.DeleteBatchEntries(ctx, id)
+}
+
+func (s *partialGCResumableStore) MarkBatchResultsPurged(ctx context.Context, id string) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
+	s.purged++
+	return s.MockResumableStore.MarkBatchResultsPurged(ctx, id)
+}
+
+type failingDeletePrefixClient struct {
+	fsapi.BatchFilesClient
+	folder, prefix string
+	count          int
+	err            error
+}
+
+func (f *failingDeletePrefixClient) DeletePrefix(ctx context.Context, folder, prefix string) (int, error) {
+	f.folder, f.prefix = folder, prefix
+	if f.err != nil {
+		return f.count, f.err
+	}
+	return f.BatchFilesClient.DeletePrefix(ctx, folder, prefix)
+}
+
+func TestCollector_PartialResultsRetentionAndRetryableCleanup(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	past, transient := now.Add(-time.Hour).Unix(), errors.New("transient cleanup failure")
+	const id, tenant = "batch-retain", "tenant-ret"
+	const prefix = "results/" + id + "/"
+	const key = prefix + "req-1.jsonl"
+	check := func(t *testing.T, ok bool, detail ...any) {
+		t.Helper()
+		if !ok {
+			t.Fatal(detail...)
+		}
+	}
+	folder, err := ucom.GetFolderNameByTenantID(tenant)
+	check(t, err == nil, err)
+	setupPartialGC := func(t *testing.T, expiry, resExp int64) (*GarbageCollector, *partialGCResumableStore, *failingDeletePrefixClient) {
+		db, store := newTestBatchDBClient(), &partialGCResumableStore{MockResumableStore: mock.NewMockResumableStore()}
+		db.Now = func() time.Time { return now }
+		store.Now = db.Now
+		store.BindBatchDB(db)
+		files := &failingDeletePrefixClient{BatchFilesClient: newTestFilesClient(t.TempDir())}
+		gc := NewGarbageCollector(db, newTestFileDBClient(), files, false, defaultInterval, 2, nil)
+		gc.SetResumableStore(store)
+		_, err := files.Store(ctx, key, folder, 0, 0, strings.NewReader("{}\n"))
+		check(t, err == nil, err)
+		item := createTestJob(id, expiry)
+		item.TenantID, item.Status = tenant, []byte(`{"status":"completed"}`)
+		item.ResultsRetentionSeconds, item.ResultsExpiresAt = 3600, resExp
+		check(t, db.DBStore(ctx, item) == nil, "store retained job")
+		store.SeedBatch(id, "proc", 1)
+		entry := api.ResumableActivationEntry{RequestID: "req-1", CustomID: "c-1", Status: "failed", ResultKey: key}
+		activation := &api.ResumableActivation{BatchID: id, ProcessorID: "proc", Epoch: 1, LeaseTTL: time.Minute, Entries: []api.ResumableActivationEntry{entry}}
+		check(t, store.ActivateResumableBatch(ctx, activation) == nil, "activate retained entry")
+		return gc, store, files
+	}
+	t.Run("active retention preserved despite past Expiry", func(t *testing.T) {
+		gc, _, files := setupPartialGC(t, past, now.Add(time.Hour).Unix())
+		res := gc.run(ctx)
+		rc, _, err := files.Retrieve(ctx, key, folder)
+		check(t, err == nil && res.BatchesDeleted == 0 && res.BatchesFailed == 0, "active retention", res, err)
+		_ = rc.Close()
+	})
+	testRetry := func(t *testing.T, expiry int64, partial, wantDeletes int) {
+		gc, store, files := setupPartialGC(t, expiry, past)
+		run := func(prefixErr, entriesErr, markErr error, failed, deleted, purged int) {
+			files.count, files.err, store.deleteErr, store.markErr = partial, prefixErr, entriesErr, markErr
+			res := gc.run(ctx)
+			check(t, res.BatchesDeleted == 0 && res.BatchesFailed == failed, "GC result", res)
+			check(t, store.deleted == deleted && store.purged == purged, "deleted/purged", store.deleted, store.purged)
+			check(t, files.folder == folder && files.prefix == prefix, "DeletePrefix", files.folder, files.prefix)
+			rows := dbGetBatchByIDs(ctx, gc.batchDBClient.(*mock.MockDBClient[api.BatchItem, api.BatchQuery]), []string{id})
+			check(t, len(rows) == 1 && rows[0].ResultsPurgedAt >= 0 && (rows[0].ResultsPurgedAt > 0) == (purged > 0), "retained row", rows)
+		}
+		run(transient, nil, nil, 1, 0, 0)
+		if expiry == 0 {
+			run(nil, transient, nil, 1, 0, 0)
+			run(nil, nil, transient, 1, 1, 0)
+		}
+		run(nil, nil, nil, 0, wantDeletes, 1)
+		_, _, err := files.Retrieve(ctx, key, folder)
+		check(t, errors.Is(err, os.ErrNotExist), "expected physical deletion", err)
+		meta, err := store.GetBatchResultsMeta(ctx, id, tenant)
+		check(t, err == nil && meta != nil && meta.ResultsExpired, "retained row", meta, err)
+	}
+	t.Run("both deadlines elapsed, retry partial DeletePrefix", func(t *testing.T) { testRetry(t, past, 1, 1) })
+	t.Run("strict three-step retry retains row with zero Expiry", func(t *testing.T) { testRetry(t, 0, 0, 2) })
 }

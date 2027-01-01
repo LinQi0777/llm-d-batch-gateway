@@ -36,6 +36,7 @@ import (
 )
 
 type mockFilesClient struct {
+	prefixScript      []deletePrefixResult
 	storeCalls        int
 	retrieveCalls     int
 	deleteCalls       int
@@ -69,6 +70,10 @@ func (m *mockFilesClient) Delete(_ context.Context, _, _ string) error {
 
 func (m *mockFilesClient) DeletePrefix(_ context.Context, _, _ string) (int, error) {
 	m.deletePrefixCalls++
+	if script := m.prefixScript; len(script) > 0 {
+		result := script[min(m.deletePrefixCalls, len(script))-1]
+		return result.deleted, result.err
+	}
 	if m.deletePrefixCalls <= m.failUntil {
 		return 0, errors.New("transient delete prefix error")
 	}
@@ -618,6 +623,26 @@ func TestDeletePrefix_SucceedsAfterRetry(t *testing.T) {
 	if deleted != 2 {
 		t.Fatalf("expected 2 deleted files, got %d", deleted)
 	}
+}
+
+type deletePrefixResult struct {
+	deleted int
+	err     error
+}
+
+func TestDeletePrefix_AccumulatesPartialCount(t *testing.T) {
+	transient := errors.New("transient partial delete failure")
+	test := func(name string, retry deletePrefixResult, wantDeleted, wantCalls int) {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockFilesClient{prefixScript: []deletePrefixResult{{1, transient}, retry}}
+			deleted, err := New(mock, retryCfg(), "test").DeletePrefix(t.Context(), "folder", "results/job-1/")
+			if deleted != wantDeleted || !errors.Is(err, retry.err) || mock.deletePrefixCalls != wantCalls {
+				t.Fatalf("deleted=%d err=%v calls=%d, want %d %v %d", deleted, err, mock.deletePrefixCalls, wantDeleted, retry.err, wantCalls)
+			}
+		})
+	}
+	test("recovery", deletePrefixResult{1, nil}, 2, 2)
+	test("exhaustion", deletePrefixResult{0, transient}, 1, 4)
 }
 
 func metricsCtx() context.Context {
